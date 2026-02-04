@@ -1,5 +1,7 @@
-use anyhow::{anyhow, Result};
-use sellect_core::{classify, IpcRequest, IpcResponse, LookupResult, QueryKind, SOCKET_PATH};
+use anyhow::{Result, anyhow};
+use sellect_core::{IpcRequest, IpcResponse, LookupResult, QueryKind, SOCKET_PATH, classify};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixListener,
@@ -13,8 +15,11 @@ async fn main() -> Result<()> {
     let listener = UnixListener::bind(SOCKET_PATH)?;
     println!("sellectd running on {}", SOCKET_PATH);
 
+    let last_result: Arc<Mutex<Option<LookupResult>>> = Arc::new(Mutex::new(None));
+
     loop {
         let (mut stream, _) = listener.accept().await?;
+        let last_result = last_result.clone();
 
         tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -27,10 +32,24 @@ async fn main() -> Result<()> {
             let resp = match req {
                 Ok(IpcRequest::Ping) => IpcResponse::Pong,
 
-                Ok(IpcRequest::Lookup(r)) => match handle_lookup(&r.text).await {
-                    Ok(res) => IpcResponse::LookupResult(res),
+                Ok(IpcRequest::Lookup(r)) => match resolve_text(r.text).await {
+                    Ok(text) => match handle_lookup(&text).await {
+                        Ok(res) => {
+                            *last_result.lock().await = Some(res.clone());
+                            IpcResponse::LookupResult(res)
+                        }
+                        Err(e) => IpcResponse::Error(e.to_string()),
+                    },
                     Err(e) => IpcResponse::Error(e.to_string()),
                 },
+
+                Ok(IpcRequest::ShowLast) => {
+                    let guard = last_result.lock().await;
+                    match guard.clone() {
+                        Some(res) => IpcResponse::LookupResult(res),
+                        None => IpcResponse::Error("no last result yet".into()),
+                    }
+                }
 
                 Err(e) => IpcResponse::Error(e.to_string()),
             };
@@ -51,7 +70,7 @@ async fn handle_lookup(text: &str) -> Result<LookupResult> {
     }
 
     let translation_pt = run_trans(&["-b", ":pt", &original]).await?;
-    
+
     let definition_en = match classify(&original) {
         QueryKind::Word => {
             let def = run_trans(&["-no-ansi", ":en", &original]).await?;
@@ -80,4 +99,48 @@ async fn run_trans(args: &[&str]) -> Result<String> {
 
 fn truncate_lines(s: &str, max_lines: usize) -> String {
     s.lines().take(max_lines).collect::<Vec<_>>().join("\n")
+}
+
+async fn resolve_text(text: Option<String>) -> Result<String> {
+    if let Some(t) = text {
+        let t = t.trim().to_string();
+        if t.is_empty() {
+            return Err(anyhow!("empty text"));
+        }
+        return Ok(t);
+    }
+
+    let primary = wl_paste(true).await.unwrap_or_default();
+    let primary = sanitize(&primary);
+    if !primary.is_empty() {
+        return Ok(primary);
+    }
+
+    let clip = wl_paste(false).await.unwrap_or_default();
+    let clip = sanitize(&clip);
+    if !clip.is_empty() {
+        return Ok(clip);
+    }
+
+    Err(anyhow!("no selection/clipboard text found"))
+}
+
+async fn wl_paste(primary: bool) -> Result<String> {
+    let mut cmd = Command::new("wl-paste");
+    if primary {
+        cmd.arg("-p");
+    }
+    let out = cmd.output().await?;
+
+    if !out.status.success() {
+        return Err(anyhow!("wl-paste failed (status {})", out.status));
+    }
+
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn sanitize(s: &str) -> String {
+    let s = s.replace('\r', "");
+    let s = s.lines().collect::<Vec<_>>().join(" ");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }

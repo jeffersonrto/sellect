@@ -17,8 +17,11 @@ enum Cmd {
     Ping,
     Lookup {
         #[arg(long)]
-        text: String,
+        text: Option<String>,
+        #[arg(long)]
+        show: bool,
     },
+    ShowLast,
 }
 
 #[tokio::main]
@@ -30,8 +33,16 @@ async fn main() -> Result<()> {
             let resp = send(IpcRequest::Ping).await?;
             print_response(resp);
         }
-        Cmd::Lookup { text } => {
+        Cmd::Lookup { text, show } => {
             let resp = send(IpcRequest::Lookup(LookupRequest { text })).await?;
+            print_response(resp);
+
+            if show {
+                let _ = tokio::process::Command::new("sellect-overlay").spawn();
+            }
+        }
+        Cmd::ShowLast => {
+            let resp = send(IpcRequest::ShowLast).await?;
             print_response(resp);
         }
     }

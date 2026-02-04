@@ -6,13 +6,13 @@ pub const SOCKET_PATH: &str = "/tmp/sellect.sock";
 pub enum IpcRequest {
     Ping,
     Lookup(LookupRequest),
+    ShowLast,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LookupRequest {
-    pub text: String,
+    pub text: Option<String>,
 }
-
 #[derive(Debug, Serialize, Deserialize)]
 pub enum IpcResponse {
     Pong,
@@ -20,7 +20,7 @@ pub enum IpcResponse {
     Error(String),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookupResult {
     pub original: String,
     pub translation_pt: String,
