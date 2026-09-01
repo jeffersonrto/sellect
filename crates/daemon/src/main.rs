@@ -1,5 +1,7 @@
 use anyhow::{Result, anyhow};
-use sellect_core::{IpcRequest, IpcResponse, LookupResult, QueryKind, SOCKET_PATH, classify};
+use sellect_core::{
+    IpcRequest, IpcResponse, LookupCache, LookupResult, QueryKind, SOCKET_PATH, classify,
+};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::{
@@ -16,10 +18,12 @@ async fn main() -> Result<()> {
     println!("sellectd running on {}", SOCKET_PATH);
 
     let last_result: Arc<Mutex<Option<LookupResult>>> = Arc::new(Mutex::new(None));
+    let cache: Arc<Mutex<LookupCache>> = Arc::new(Mutex::new(LookupCache::default()));
 
     loop {
         let (mut stream, _) = listener.accept().await?;
         let last_result = last_result.clone();
+        let cache = cache.clone();
 
         tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -33,7 +37,7 @@ async fn main() -> Result<()> {
                 Ok(IpcRequest::Ping) => IpcResponse::Pong,
 
                 Ok(IpcRequest::Lookup(r)) => match resolve_text(r.text).await {
-                    Ok(text) => match handle_lookup(&text).await {
+                    Ok(text) => match handle_lookup(&text, &cache).await {
                         Ok(res) => {
                             *last_result.lock().await = Some(res.clone());
                             IpcResponse::LookupResult(res)
@@ -63,10 +67,14 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn handle_lookup(text: &str) -> Result<LookupResult> {
+async fn handle_lookup(text: &str, cache: &Mutex<LookupCache>) -> Result<LookupResult> {
     let original = text.trim().to_string();
     if original.is_empty() {
         return Err(anyhow!("empty text"));
+    }
+
+    if let Some(hit) = cache.lock().await.get(&original) {
+        return Ok(hit);
     }
 
     let translation_pt = run_trans(&["-b", ":pt", &original]).await?;
@@ -80,11 +88,19 @@ async fn handle_lookup(text: &str) -> Result<LookupResult> {
         QueryKind::Phrase => None,
     };
 
-    Ok(LookupResult {
+    let res = LookupResult {
         original,
         translation_pt,
         definition_en,
-    })
+    };
+
+    // An empty translation means `trans` came back with nothing (offline, rate limited);
+    // caching it would keep the bad answer for the rest of the session.
+    if !res.translation_pt.is_empty() {
+        cache.lock().await.insert(&res.original, res.clone());
+    }
+
+    Ok(res)
 }
 
 async fn run_trans(args: &[&str]) -> Result<String> {
